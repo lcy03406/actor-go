@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"time"
@@ -26,6 +27,8 @@ type ActorControl struct {
 	// postponeTimer 延后队列的兜底 flush 定时器（见 armPostponeFlush）：
 	// 队列非空时武装，保证不发消息的 actor 也能周期性重试。
 	postponeTimer TimerId
+	// testHooks 仅测试控制块使用（NewTestControl）；生产 Actor 恒为 nil。
+	testHooks *TestControl
 }
 
 type timerItem struct {
@@ -119,6 +122,10 @@ func (a *ActorControl) PushOnQuit(fn func()) {
 //
 // 当前正在执行的 handler 会正常执行完毕，已在 mailbox 中的后续消息会以 ActorClosedError 失败。
 func (a *ActorControl) Quit() {
+	if a.testHooks != nil {
+		a.testHooks.markQuit()
+		return
+	}
 	a.active = false
 }
 
@@ -137,11 +144,18 @@ func (a *ActorControl) Quit() {
 // 若不调用 Open（且不调用 Quit），Actor 处理完当前消息后保持空闲状态，
 // 按已有逻辑处理下一条可 spawn 消息或空闲销毁。
 func (a *ActorControl) Open() {
+	if a.testHooks != nil {
+		a.testHooks.markOpen()
+		return
+	}
 	a.active = true
 }
 
 // Timer 在指定延迟后向 Actor 自身发送回调，返回可取消的 Timer Id。
 func (a *ActorControl) Timer(name string, d time.Duration, fn func()) TimerId {
+	if a.testHooks != nil {
+		return a.testHooks.timerStart(name, d, fn)
+	}
 	if a.timers == nil {
 		a.timers = make(map[TimerId]timerItem)
 	}
@@ -179,6 +193,9 @@ func (a *ActorControl) Timer(name string, d time.Duration, fn func()) TimerId {
 
 // StopTimer 取消定时器，返回true表示成功取消，false表示已经触发了或ID不存在
 func (a *ActorControl) StopTimer(timerId TimerId) bool {
+	if a.testHooks != nil {
+		return a.testHooks.timerStop(timerId)
+	}
 	if a.timers == nil {
 		return false
 	}
@@ -291,6 +308,9 @@ func (a *ActorControl) hasPostpone(id any) bool {
 // 返回 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
 // 返回其它错误如消息路由错误等，通常调用方业务逻辑不应重试。
 func APostOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) error {
+	if a.testHooks != nil {
+		return a.testHooks.recordPost(id, req, true)
+	}
 	a.poseponePost()
 	if a.hasPostpone(id) {
 		err := &ActorPostponeError{Id: id}
@@ -309,6 +329,9 @@ func APostOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 an
 // 返回其它错误如消息路由错误等，不进入延迟队列，不会自动重试，通常调用方业务逻辑也不应重试。
 // 与普通Post类似，保证消息顺序但不保证逻辑顺序。延后期间本actor将转而执行后续逻辑，特别是能处理对方发来的请求，避免死锁。
 func APost[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) (err error) {
+	if a.testHooks != nil {
+		return a.testHooks.recordPost(id, req, false)
+	}
 	a.poseponePost()
 	if a.hasPostpone(id) {
 		// 仍然很忙，排队等待
@@ -336,6 +359,20 @@ func APost[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a
 // 返回 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
 // 返回其它错误如消息路由错误、对端处理错误等，通常调用方业务逻辑不应重试。
 func ACall[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) (rep R, err error) {
+	if a.testHooks != nil {
+		v, err := a.testHooks.recordCall(id, req)
+		if err != nil {
+			return rep, err
+		}
+		if v == nil {
+			return rep, nil
+		}
+		r, ok := v.(R)
+		if !ok {
+			return rep, fmt.Errorf("actor: TestControl call reply %T does not match %T", v, rep)
+		}
+		return r, nil
+	}
 	for i := range 3 {
 		if i > 0 {
 			t := time.Duration(i*i*20) * time.Millisecond
@@ -391,6 +428,15 @@ func splitIdErr[A ActorId](list []IdErr[A]) (p []A, np []IdErr[A]) {
 // 返回列表中 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
 // 返回其它错误如消息路由错误等，通常调用方业务逻辑不应重试。
 func AMulticastOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, ids []A, req Q) ([]IdErr[A], error) {
+	if a.testHooks != nil {
+		var list []IdErr[A]
+		for _, id := range ids {
+			if err := a.testHooks.recordPost(id, req, true); err != nil {
+				list = append(list, IdErr[A]{Id: id, Err: err})
+			}
+		}
+		return list, nil
+	}
 	a.poseponePost()
 	p, np := splitPostpone(a, ids)
 	list, err := FMulticast(a.Manager(), a.ilogger, a.fromSeq(a.from), np, req)
@@ -417,6 +463,15 @@ func AMulticastOnceKeys[X any, A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0
 // 返回列表中 ActorBusyError 或 ActorPostponeError 表示消息已进入延迟队列，将自动重试，调用方不应再次发送同一请求，否则会重复。
 // 返回其它错误如消息路由错误等，不进入延迟队列，不会自动重试，通常调用方业务逻辑也不应重试。
 func AMulticast[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, ids []A, req Q) ([]IdErr[A], error) {
+	if a.testHooks != nil {
+		var list []IdErr[A]
+		for _, id := range ids {
+			if err := a.testHooks.recordPost(id, req, false); err != nil {
+				list = append(list, IdErr[A]{Id: id, Err: err})
+			}
+		}
+		return list, nil
+	}
 	a.poseponePost()
 	p, np := splitPostpone(a, ids)
 	list, err := FMulticast(a.Manager(), a.ilogger, a.fromSeq(a.from), np, req)
@@ -449,5 +504,8 @@ func AMulticastKeys[X any, A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q
 
 // ABroadcast 向指定 Group 的所有 Actor 广播 fire-and-forget 消息。
 func ABroadcast[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, req Q) (int, error) {
+	if a.testHooks != nil {
+		return 0, a.testHooks.recordPost(nil, req, false)
+	}
 	return FBroadcast(a.Manager(), a.ilogger, a.fromSeq(a.from), req)
 }
