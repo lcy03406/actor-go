@@ -241,8 +241,17 @@ func TestGrainPersistence(t *testing.T) {
 			t.Fatalf("第 %d 击失败: %v", i+1, err)
 		}
 	}
-	if got := status(t, ctx, srv1.Mgr, alice); got.Level != 2 || got.Gold != 30 {
-		t.Fatalf("升级前状态不符: %+v", got)
+	// 攻击结算异步：Damage → CombatResult 回执到达攻击方后发奖，轮询等到 3 击全部结算。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := status(t, ctx, srv1.Mgr, alice)
+		if got.Level == 2 && got.Gold == 30 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("升级前状态不符: %+v", got)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// 优雅停机：退出钩子在 CloseManager 里把 grain 落盘。

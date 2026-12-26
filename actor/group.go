@@ -56,58 +56,61 @@ func (g *group[A, S]) isStopping() bool {
 	return g.stopping.Load()
 }
 
+// holdActor 在 map 读锁内查找并 tryHold（取一个发送引用，已关闭则失败）。
+// 返回非 nil 时调用方持有一个引用，负责用完 unhold；
+// 已关闭（正在退出）或不存在返回 nil。
 func (g *group[A, S]) holdActor(id A) *actorRuntime[A, S] {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	a := g.actors[id]
-	if a == nil || a.closed.Load() {
+	if a == nil || !a.tryHold() {
 		return nil
 	}
-	a.hold()
 	return a
 }
 
-// holdActorForRef 在读锁内 hold 目标 Actor，返回用于构造 ActorRef 的运行时句柄。
+// holdActorForRef 在读锁内查找并 tryHold 目标 Actor，返回用于构造 ActorRef 的运行时句柄。
 // 调用方负责在 ActorRef.Release() 中 unhold。
 func (g *group[A, S]) holdActorForRef(id A) *actorRuntime[A, S] {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	a := g.actors[id]
-	if a == nil || a.closed.Load() {
+	if a == nil || !a.tryHold() {
 		return nil
 	}
-	a.hold()
 	return a
 }
 
 func (g *group[A, S]) spawnActor(id A) (*actorRuntime[A, S], bool) {
 	// newActor 在锁外预分配，锁内仅做 map 插入。
 	actor := newActor(id, g, g.options)
-	// 新 actor 对其他 goroutine 不可见，Store 放在锁外安全。
-	// holder=2：1 管理器引用（阻止退出），1 调用方引用（用完 unhold）。
-	actor.holder.Store(2)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.isStopping() {
-		return nil, false
-	}
-	old := g.actors[id]
-	if old != nil {
-		if old.closed.Load() {
-			//已经在关闭了，等它死透
-			<-old.doneCh
-			//map不用管，removeActor只在匹配它自己时移除
-		} else {
-			//旧的能用。设置closed的地方都加锁了，判断可靠。
-			old.hold()
+	for {
+		g.mu.Lock()
+		if g.isStopping() {
+			g.mu.Unlock()
+			return nil, false
+		}
+		old := g.actors[id]
+		if old == nil {
+			g.actors[id] = actor
+			g.actorIdle(id) // 与 map insert 原子：防止外部在 actorWake 前读到未标 idle 的 actor
+			//初始为Idle状态，在实际处理到spawn消息时Wake
+			//注意这里不要再取引用，newActor 初始 holder=2 已含调用方引用
+			g.mu.Unlock()
+			return actor, true
+		}
+		if old.tryHold() {
+			// 旧的还活着，复用它（tryHold 已为本次发送取引用）。
+			g.mu.Unlock()
 			return old, false
 		}
+		// 旧 Actor 已在关闭：必须在锁外等它彻底退出（removeActor 要拿写锁，持锁等会死锁；
+		// 等它退出也保证旧的 OnQuit/落盘先于新 Actor 启动）。doneCh 关闭与移出 map
+		// 在同一写锁临界区内完成，醒来后重试即可看到 old==nil。
+		done := old.doneCh
+		g.mu.Unlock()
+		<-done
 	}
-	g.actors[id] = actor
-	g.actorIdle(id) // 与 map insert 原子：防止外部在 actorWake 前读到未标 idle 的 actor
-	//初始为Idle状态，在实际处理到spawn消息时Wake
-	//注意这里不要hold()，初始已经有2了
-	return actor, true
 }
 
 // resolveActor 唤醒已有 actor 或创建新 actor。
@@ -125,6 +128,11 @@ func (g *group[A, S]) resolveActor(id A, allow_spawn bool) (*actorRuntime[A, S],
 		return nil, &ActorNotFoundError{Id: id}
 	}
 	actor, spawn := g.spawnActor(id)
+	if actor == nil {
+		// 检查 stopping 后到 spawnActor 取锁之间 group 被关闭：spawnActor 返回 nil,false。
+		// 必须报错，否则调用方会对 nil actor 解引用（如 handlerPost 的 defer a.unhold()）。
+		return nil, &GroupClosedError{Id: id}
+	}
 	if spawn {
 		go actor.run()
 	}
@@ -138,9 +146,8 @@ func (g *group[A, S]) holdActors(ids []A) ([]*actorRuntime[A, S], []A) {
 	defer g.mu.RUnlock()
 	for _, id := range ids {
 		a := g.actors[id]
-		if a != nil && !a.closed.Load() {
+		if a != nil && a.tryHold() {
 			//FIXME 这里有一处语义没对齐，如果多播请求是allow_spawn的，当前实现能否spawn成功取决于是否还在idle缓存中，应实现可spawn或明确多播不spawn
-			a.hold()
 			values = append(values, a)
 		} else {
 			notfound = append(notfound, id)
@@ -154,8 +161,7 @@ func (g *group[A, S]) holdAllActors() []*actorRuntime[A, S] {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	for _, a := range g.actors {
-		if !a.closed.Load() {
-			a.hold()
+		if a.tryHold() {
 			values = append(values, a)
 		}
 	}
@@ -219,6 +225,7 @@ func (g *group[A, S]) closeGroup() {
 		return
 	}
 	g.cancel()
+	// 读锁即可：requestClose 的 closed CAS 与 tryHold 的复核保证互斥，不修改 map。
 	g.mu.RLock()
 	for _, a := range g.actors {
 		a.requestClose()
@@ -244,6 +251,7 @@ func (g *group[A, S]) joinGroup() {
 
 // closeActor 温和关闭单个 actor：requestClose（标记 closed + close quit）。
 // 不 cancel ctx，in-flight handler 正常完成。
+// 读锁即可：与并发 tryHold 的竞态由 closed 复核兜住（见 tryHold），不需要写锁。
 func (g *group[A, S]) closeActor(id A) bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -256,6 +264,7 @@ func (g *group[A, S]) closeActor(id A) bool {
 }
 
 // killActor 强制关闭单个 actor：cancel ctx（中断 handler）+ requestClose。
+// 锁策略同 closeActor：查表用读锁，cancel/置位靠 ctx 与 closed 复核自身的原子性。
 func (g *group[A, S]) killActor(id A) bool {
 	g.mu.RLock()
 	a, ok := g.actors[id]
@@ -268,8 +277,8 @@ func (g *group[A, S]) killActor(id A) bool {
 }
 
 // joinActor 等待指定 actor 的 run 循环完全退出。
-// 若 actor 不存在（从未创建或已从 map 移除）则返回 false。
-// 通常先调用 CloseActor 或 KillActor，再调用 JoinActor。
+// 「不在 map」与「doneCh 已关闭」等价（见 removeActor）：返回 true 时已等到退出，
+// 返回 false 时它早已退出并清理完毕——两种情况调用方都可直接认为 join 完成。
 func (g *group[A, S]) joinActor(id A) bool {
 	g.mu.RLock()
 	a, ok := g.actors[id]
@@ -292,15 +301,16 @@ func (g *group[A, S]) actorWake(_ A) {
 func (g *group[A, S]) actorQuit(a *actorRuntime[A, S], buf []invokable[A, S]) ([]invokable[A, S], bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if a.closed.Load() {
+	if a.isClosed() {
 		//已经准备关了，不需要这边处理
 		return buf, false
 	}
 	if a.holder.Load() > 1 {
-		//有别人正在send，先不关
+		//有别人正在send（或 ActorRef 持有引用），先不关
 		return buf, false
 	}
-	//加了锁不会有人拿到Actor, holder == 1说明已经拿到Actor的也用完了，所以不会有人send，尝试排空mailbox
+	//持写锁挡住了新的 tryHold/holdActor（它们要读锁），holder == 1 说明之前拿到引用的也都用完了，
+	//不会有人再 send，尝试排空 mailbox
 	buf = a.pumpMailbox(buf)
 	if len(buf) > 0 {
 		//还有事情没处理，不能退出
@@ -311,11 +321,14 @@ func (g *group[A, S]) actorQuit(a *actorRuntime[A, S], buf []invokable[A, S]) ([
 	return buf, true
 }
 
+// removeActor 是 run 循环唯一的退出出口：在同一个写锁临界区内把 Actor 移出 map 并关闭 doneCh。
+// 清理（OnQuit / 排空 mailbox 回错误 / cancel / 日志）在调用前已全部完成，临界区内只剩这两步，
+// 因此「不在 map」与「doneCh 已关闭」完全等价，不存在看到缺席但尚未退干净的窗口。
 func (g *group[A, S]) removeActor(a *actorRuntime[A, S]) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.actors[a.id] != a {
-		return
+	if g.actors[a.id] == a {
+		delete(g.actors, a.id)
 	}
-	delete(g.actors, a.id)
+	close(a.doneCh)
 }

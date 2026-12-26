@@ -41,7 +41,7 @@ func (r *ActorRef[A, S]) Release() {
 
 // Valid 检查引用是否仍然有效（未释放且目标 Actor 未关闭）。
 func (r *ActorRef[A, S]) Valid() bool {
-	return r.target != nil && !r.target.closed.Load()
+	return r.target != nil && !r.target.isClosed()
 }
 
 // Id 返回目标 Actor 的 ID。
@@ -52,7 +52,7 @@ func (r *ActorRef[A, S]) Id() A {
 // RefPost 通过 ActorRef 向目标 Actor 发送 fire-and-forget 消息，绕过 Group 查找。
 // 消息处理仍受 handler 注册类型的 spawn/query 约束，与标准 Post 语义一致。
 func RefPost[A ActorId, S anyState, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](ref *ActorRef[A, S], req Q) error {
-	if ref.target.closed.Load() {
+	if ref.target.isClosed() {
 		return &ActorClosedError{ref.target.id}
 	}
 	gh, err := findHandler(ref.mgr, ref.target.id, req)
@@ -69,7 +69,7 @@ func RefPost[A ActorId, S anyState, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 
 // RefCall 通过 ActorRef 向目标 Actor 发送请求并等待回复，绕过 Group 查找。
 // 消息处理仍受 handler 注册类型的 spawn/query 约束，与标准 Call 语义一致。
 func RefCall[A ActorId, S anyState, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](ctx context.Context, ref *ActorRef[A, S], req Q) (R, error) {
-	if ref.target.closed.Load() {
+	if ref.target.isClosed() {
 		var zero R
 		return zero, &ActorClosedError{ref.target.id}
 	}
@@ -94,7 +94,7 @@ func RefCall[A ActorId, S anyState, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 
 // RefSafeCall 通过 ActorRef 向目标 Actor 发送请求并等待回复，绕过 Group 查找。
 // 消息处理仍受 handler 注册类型的 spawn/query 约束，与标准 Call 语义一致。
 func RefSafeCall[A ActorId, S anyState, Q Request[A, R, Q0, R0], R SafeReply[R0], Q0 any, R0 any](ctx context.Context, ref *ActorRef[A, S], req Q) (R, error) {
-	if ref.target.closed.Load() {
+	if ref.target.isClosed() {
 		var zero R
 		return zero, &ActorClosedError{ref.target.id}
 	}

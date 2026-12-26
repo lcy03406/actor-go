@@ -4,25 +4,28 @@ import (
 	"context"
 	"log/slog"
 	"runtime"
+	"sync"
 	"sync/atomic"
 )
 
-// Actor 泛型 Actor。
+// actorRuntime 是 Group 中一个 Actor 槽位的运行时。
 type actorRuntime[A ActorId, S anyState] struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	id      A
 	g       *group[A, S]
 	logger  *slog.Logger
-	closed  atomic.Bool //外部请求关闭
+	closed  atomic.Bool
 	mailbox chan invokable[A, S]
 	doneCh  chan struct{}
 	holder  atomic.Int32 //引用计数，初始1，为0时关闭mailbox
+
+	closeOnce sync.Once
 }
 
 func newActor[A ActorId, S anyState](id A, g *group[A, S], options Options) *actorRuntime[A, S] {
 	ctx, cancel := context.WithCancel(g.ctx)
-	return &actorRuntime[A, S]{
+	a := &actorRuntime[A, S]{
 		ctx:     ctx,
 		cancel:  cancel,
 		id:      id,
@@ -31,14 +34,36 @@ func newActor[A ActorId, S anyState](id A, g *group[A, S], options Options) *act
 		mailbox: make(chan invokable[A, S], options.BufMails),
 		doneCh:  make(chan struct{}),
 	}
+	// holder=2：1 管理器引用（阻止退出）+ 1 调用方引用（这次 spawn 的发送方，用完 unhold）。
+	a.holder.Store(2)
+	return a
 }
 
-func (a *actorRuntime[A, S]) hold() {
-	a.holder.Add(1)
+// isClosed 报告是否已请求关闭。无锁读：closed 只会 false→true。
+func (a *actorRuntime[A, S]) isClosed() bool {
+	return a.closed.Load()
 }
+
+// tryHold 为一次发送（或 ActorRef）取一个引用；已请求关闭则失败。
+//
+// 加引用，加完复核一次：若期间已被置 closed，归还引用并失败。
+// 复核通过时，requestClose 的释放还没发生（置 closed 先于释放管理器引用），
+// 它减引用时必然看到本次引用，mailbox 不会在本引用归还前被关闭；
+// 反之若复核失败，则本次引用不留痕（不会出现在 mailbox 已关之后又加回来）。
+func (a *actorRuntime[A, S]) tryHold() bool {
+	a.holder.Add(1)
+	if a.closed.Load() {
+		a.unhold()
+		return false
+	}
+	return true
+}
+
+// unhold 归还一个引用；引用归零则关闭 mailbox。
+// closeOnce 兜底：tryHold 的回退路径可能与 requestClose 的释放同时把计数减到 0。
 func (a *actorRuntime[A, S]) unhold() {
 	if a.holder.Add(-1) == 0 {
-		close(a.mailbox)
+		a.closeOnce.Do(func() { close(a.mailbox) })
 	}
 }
 
@@ -52,11 +77,11 @@ func (a *actorRuntime[A, S]) send(m invokable[A, S]) error {
 	}
 }
 
-// requestClose 请求 actor 退出：标记 closed 拒绝新消息，发送 closeMsg 通知 run 退出。
-// 幂等。不关闭 mailbox——mailbox 由 GC 回收，避免 send 向已关闭 channel 写入 panic。
+// requestClose 请求 actor 退出：置 closed 拒绝新发送，再释放管理器引用
+// （引用归零则关闭 mailbox，唤醒阻塞在接收上的 run 循环）。幂等。
 func (a *actorRuntime[A, S]) requestClose() {
 	if a.closed.CompareAndSwap(false, true) {
-		a.unhold() //减掉管理器对actor的引用，为0则会关闭mailbox
+		a.unhold() // 释放管理器引用
 	}
 }
 
@@ -67,13 +92,15 @@ func (a *actorRuntime[A, S]) kill() {
 }
 
 func (a *actorRuntime[A, S]) run() {
+	// 退出清理全部完成后，由 removeActor 在写锁内一次性完成「移出 map + 关闭 doneCh」。
+	// 两个信号互相蕴含：doneCh 关闭 ⇒ 已不在 map（JoinActor 返回后 Count 精确）；
+	// 不在 map ⇒ doneCh 已关闭（spawnActor / joinActor 看到缺席即可判定已彻底退出）。
 	defer a.g.removeActor(a)
-	defer close(a.doneCh)
 	buf := make([]invokable[A, S], 0)
 	var ctx *ActorContext[A, S]
 MainLoop:
 	for {
-		if a.closed.Load() {
+		if a.isClosed() {
 			break MainLoop
 		}
 		//pop all messages
@@ -89,7 +116,7 @@ MainLoop:
 		}
 		x := 0
 		for x < len(buf) {
-			if a.closed.Load() {
+			if a.isClosed() {
 				buf = buf[x:]
 				break MainLoop
 			}

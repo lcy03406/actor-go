@@ -333,7 +333,8 @@ func KillActor[A ActorId](mgr *Manager, id A) bool {
 }
 
 // JoinActor 等待指定 Actor 的 run 循环完全退出。
-// 若 Actor 不存在（从未创建或已清理）则返回 false。
+// 返回时该 Actor 已从 Group 移除（Count 不再计入）；返回 true 表示等到了它退出，
+// 返回 false 表示 Actor 不存在（从未创建，或已在调用前彻底退出并清理——同样视为 join 完成）。
 // 通常先调用 CloseActor 或 KillActor，再调用 JoinActor。
 func JoinActor[A ActorId](mgr *Manager, id A) bool {
 	g := findGroup(mgr, id)

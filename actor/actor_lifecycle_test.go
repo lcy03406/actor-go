@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,9 +113,8 @@ func TestCloseActorBasic(t *testing.T) {
 	if !actor.CloseActor(mgr, id) {
 		t.Error("expected CloseActor to return true for existing actor")
 	}
-	if !actor.JoinActor(mgr, id) {
-		t.Error("expected JoinActor to return true after CloseActor")
-	}
+	// JoinActor 返回 false 表示 Actor 在查找前已彻底退出并清理（无事可等），两种返回值都算 join 完成。
+	actor.JoinActor(mgr, id)
 	if count, _ := actor.Count[TestActorId](mgr); count != 0 {
 		t.Errorf("expected 0 actors after close+join, got %d", count)
 	}
@@ -143,9 +143,7 @@ func TestKillActorBasic(t *testing.T) {
 	if !actor.KillActor(mgr, id) {
 		t.Error("expected KillActor to return true for existing actor")
 	}
-	if !actor.JoinActor(mgr, id) {
-		t.Error("expected JoinActor to return true after KillActor")
-	}
+	actor.JoinActor(mgr, id) // 返回 false 表示已彻底退出并清理，同样算 join 完成
 	if count, _ := actor.Count[TestActorId](mgr); count != 0 {
 		t.Errorf("expected 0 actors after kill+join, got %d", count)
 	}
@@ -342,9 +340,8 @@ func TestRespawnAfterClose(t *testing.T) {
 	if !actor.CloseActor(mgr, id) {
 		t.Fatal("CloseActor returned false")
 	}
-	if !actor.JoinActor(mgr, id) {
-		t.Fatal("JoinActor returned false")
-	}
+	// JoinActor 返回 false 表示 Actor 在查找前已彻底退出并清理（无事可等）；返回即保证已从 map 移除。
+	actor.JoinActor(mgr, id)
 	if count, _ := actor.Count[TestActorId](mgr); count != 0 {
 		t.Fatalf("expected 0 actors after close+join, got %d", count)
 	}
@@ -471,9 +468,8 @@ func TestQuitExitsAtEndOfMessage(t *testing.T) {
 	}
 
 	// Quit 是自身发起的退出，在第一次 Call 返回后 run loop 已开始清理流程。
-	// 先检查 Count：无论 run loop 清理到哪一步，closed=true 的 actor 已不被计数。
-	// 再 JoinActor：无论返回 true（还在 map 中，等待 doneCh）还是 false（已从 map 移除），
-	// 只要不卡死就说明 run goroutine 已退出。
+	// 先等待 Count 归零（run loop 退出并 removeActor 后）；再 JoinActor：
+	// 无论返回 true（仍在 map 中，等待 doneCh）还是 false（已从 map 移除），只要不卡死就说明 run goroutine 已退出。
 	testutil.WaitStop[TestActorId](t, mgr, time.Second)
 	actor.JoinActor(mgr, id) // 不应卡死，返回值无所谓
 }
@@ -567,9 +563,8 @@ func TestActorRespawnAfterKill(t *testing.T) {
 	if !actor.KillActor(mgr, id) {
 		t.Fatal("KillActor returned false")
 	}
-	if !actor.JoinActor(mgr, id) {
-		t.Fatal("JoinActor returned false")
-	}
+	// JoinActor 返回 false 表示 Actor 在查找前已彻底退出并清理（无事可等）；返回即保证已从 map 移除。
+	actor.JoinActor(mgr, id)
 	if count, _ := actor.Count[TestActorId](mgr); count != 0 {
 		t.Fatalf("expected 0 actors after kill+join, got %d", count)
 	}
@@ -640,5 +635,52 @@ func TestActorFinalizeWithInFlight(t *testing.T) {
 
 	if count, _ := actor.Count[TestActorId](mgr); count != 0 {
 		t.Errorf("expected 0 actors after finalize, got %d", count)
+	}
+}
+
+// TestCloseActorConcurrentSend 回归：CloseActor/KillActor 置 closed 必须与并发发送方的
+// 「判 closed + hold」互斥。修复前发送方可能 hold 到管理引用已归零（mailbox 已关闭）的
+// Actor，send 触发 panic: send on closed channel（或 unhold 二次 close）。
+func TestCloseActorConcurrentSend(t *testing.T) {
+	mgr := actor.NewManager(slog.Default())
+	setupManager(mgr)
+
+	for i := 0; i < 100; i++ {
+		id := TestActorId{ServerId: 1, OpenId: fmt.Sprintf("race_%d", i)}
+		if err := actor.Post(mgr, id, &TestLogin{Data: TestActorData{Int: 100}}); err != nil {
+			t.Fatalf("iter %d: Post Login failed: %v", i, err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for j := 0; j < 50; j++ {
+					_ = actor.Post(mgr, id, &TestAdd{Add: 1})
+				}
+			}()
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			actor.CloseActor(mgr, id)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			actor.KillActor(mgr, id)
+		}()
+		close(start)
+		wg.Wait()
+
+		// 并发期间被重新 spawn 的残留 Actor 收尾关闭，再等 map 清空（下一轮从干净状态开始）。
+		actor.CloseActor(mgr, id)
+		if !testutil.WaitStop[TestActorId](t, mgr, time.Second) {
+			return
+		}
 	}
 }
