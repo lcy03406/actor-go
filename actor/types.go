@@ -25,8 +25,13 @@ func actorTypeOf[A ActorId]() ActorType {
 	return id.ActorType()
 }
 
-func actorNameOf[A ActorId](id A) string {
+// actorBaseName 返回 Actor 的日志 / From 名字前缀（<type>.<id>）。
+func actorBaseName(id ActorIdBase) string {
 	return string(id.ActorType()) + "." + id.String()
+}
+
+func actorNameOf[A ActorId](id A) string {
+	return actorBaseName(id)
 }
 
 type anyState interface{}

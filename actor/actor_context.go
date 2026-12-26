@@ -3,7 +3,6 @@ package actor
 import (
 	"context"
 	"log/slog"
-	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -20,46 +19,33 @@ func newActorContext[A ActorId, S anyState](actor *actorRuntime[A, S]) *ActorCon
 	ctx, cancel := context.WithCancel(actor.ctx)
 	g := actor.g
 	id := actor.id
-	seqCounter := new(int)
-	return &ActorContext[A, S]{
-		ctrl: ActorControl{
-			ctx:     ctx,
-			alogger: actor.logger,
-			ilogger: actor.logger,
-			fromSeq: func(f From) From {
-				*seqCounter++
-				seq := *seqCounter
-				origin := f.Origin
-				reqSeq := actorNameOf(id) + "." + strconv.Itoa(seq)
-				if len(origin) == 0 {
-					origin = reqSeq
-				}
-				return From{Origin: origin, ReqSeq: reqSeq}
-			},
-			traceSend: actor.g.options.TraceSend,
-			mgr:       actor.g.mgr,
-			cancel:    cancel,
-			selfId:    id,
-			timerFn: func(i *timerStub) func() {
-				return func() {
-					a := g.holdActor(id)
-					if a == nil {
-						actor.logger.Warn("timer fired after closed")
-						return
-					}
-					defer a.unhold()
-					if a != actor {
-						actor.logger.Warn("timer fired after respawn")
-						return
-					}
-					if err := actor.send(timerInvoke[A, S]{i}); err != nil {
-						actor.logger.Error("timer send failed", "error", err)
-					}
-				}
-			},
-		},
-		actor: actor,
+	ctrl := newControlBase(controlBase{
+		ctx:     ctx,
+		logger:  actor.logger,
+		fromSeq: newFromSeq(actorNameOf(id)),
+		trace:   actor.g.options.TraceSend,
+		mgr:     actor.g.mgr,
+		cancel:  cancel,
+		selfId:  id,
+	})
+	ctrl.timerFn = func(i *timerStub) func() {
+		return func() {
+			a := g.holdActor(id)
+			if a == nil {
+				actor.logger.Warn("timer fired after closed")
+				return
+			}
+			defer a.unhold()
+			if a != actor {
+				actor.logger.Warn("timer fired after respawn")
+				return
+			}
+			if err := actor.send(timerInvoke[A, S]{i}); err != nil {
+				actor.logger.Error("timer send failed", "error", err)
+			}
+		}
 	}
+	return &ActorContext[A, S]{ctrl: ctrl, actor: actor}
 }
 
 func (a *ActorContext[A, S]) clear() {

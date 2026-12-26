@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -78,6 +79,49 @@ type postponeItem struct {
 // 队列的常规重试入口是发送方下一次 APost/ACall/AMulticast（poseponePost），
 // 但长期不发消息的 actor 会把队列压到本次生命周期结束；本定时器是这条路径的兜底。
 const postponeFlushInterval = 100 * time.Millisecond
+
+// newFromSeq 构造控制块的 From 序号生成器：ReqSeq = <actorName>.<递增序号>，
+// Origin 缺省沿用调用方传入的 Origin（顶层消息即以 ReqSeq 为 Origin）。
+// 生产 Actor（newActorContext）与测试作用域（NewTestControl）共用，保证两侧序号形态一致。
+func newFromSeq(actorName string) func(From) From {
+	seqCounter := new(int)
+	return func(f From) From {
+		*seqCounter++
+		reqSeq := actorName + "." + strconv.Itoa(*seqCounter)
+		origin := f.Origin
+		if origin == "" {
+			origin = reqSeq
+		}
+		return From{Origin: origin, ReqSeq: reqSeq}
+	}
+}
+
+// controlBase 是构造 ActorControl 的公共底座字段：生产（newActorContext）与测试作用域
+// （NewTestControl）都经 newControlBase 起手，避免两处各写字面量导致初始化字段漂移
+// （如 traceSend 被遗漏）。可替换边界（transport / sched / sleepFn / timerFn）由调用方
+// 在拿到控制块后按形态补齐。
+type controlBase struct {
+	ctx     context.Context
+	logger  *slog.Logger
+	fromSeq func(From) From
+	trace   TraceOption
+	mgr     *Manager
+	cancel  func()
+	selfId  ActorIdBase
+}
+
+func newControlBase(in controlBase) ActorControl {
+	return ActorControl{
+		ctx:       in.ctx,
+		alogger:   in.logger,
+		ilogger:   in.logger,
+		fromSeq:   in.fromSeq,
+		traceSend: in.trace,
+		mgr:       in.mgr,
+		cancel:    in.cancel,
+		selfId:    in.selfId,
+	}
+}
 
 func (a *ActorControl) clear() {
 	// 退出前最后一次 flush：延后队列挂在**本次生命周期**的 ActorControl 上（下次
@@ -388,6 +432,33 @@ func sendCall[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any
 	return r, nil
 }
 
+// sendMulticast 是"立即投递一次 Multicast"的唯一出口：测试作用域装了 transport 则走它，
+// 否则走生产路由 FMulticast。返回值与 ids 按位对应（nil = 已投递），只承载"投递这一步"
+// 的逐目标错误；延后队列判定与 busy / postponed 分类在 AMulticast* 里照常执行。
+func sendMulticast[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, from From, ids []A, req Q, once bool) ([]error, error) {
+	errs := make([]error, len(ids))
+	if len(ids) == 0 {
+		return errs, nil
+	}
+	if a.transport != nil {
+		return a.transport.multicast(from, anyTargets(ids), req, once), nil
+	}
+	list, err := FMulticast(a.Manager(), a.ilogger, from, ids, req)
+	if err != nil {
+		return nil, err
+	}
+	// FMulticast 的返回列表由"已找到的 actor + notfound"两段拼成，不保证与 ids 同序：
+	// 按 id 回填到 ids 的位置，与 transport 实现保持同一口径（按位对应）。
+	byID := make(map[A]error, len(list))
+	for _, ie := range list {
+		byID[ie.Id] = ie.Err
+	}
+	for i, id := range ids {
+		errs[i] = byID[id]
+	}
+	return errs, nil
+}
+
 func anyTargets[A ActorId](ids []A) []any {
 	out := make([]any, len(ids))
 	for i, id := range ids {
@@ -495,43 +566,30 @@ func splitPostpone[A ActorId](a *ActorControl, ids []A) (p []A, np []A) {
 	return
 }
 
-func splitIdErr[A ActorId](list []IdErr[A]) (p []A, np []IdErr[A]) {
-	for _, idErr := range list {
-		err := idErr.Err
-		if err == nil {
-			np = append(np, idErr)
-		} else if _, ok := err.(*ActorBusyError); !ok {
-			np = append(np, idErr)
-		} else {
-			p = append(p, idErr.Id)
+// collectIdErr 把 sendMulticast 的按位错误表收成只含失败项的 IdErr 列表（nil = 已投递）。
+func collectIdErr[A ActorId](ids []A, errs []error) []IdErr[A] {
+	var list []IdErr[A]
+	for i, id := range ids {
+		if errs[i] != nil {
+			list = append(list, IdErr[A]{Id: id, Err: errs[i]})
 		}
 	}
-	return
+	return list
 }
 
 // AMulticastOnce 向指定 Group 的一组 Actor 发送 fire-and-forget 消息。
-// 返回列表中 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
-// 返回其它错误如消息路由错误等，通常调用方业务逻辑不应重试。
+// 返回列表只含未成功投递的目标：ActorBusyError 或 ActorPostponeError 表示因对方正忙而没有成功投递，
+// 调用方可以再次发送同一请求。返回其它错误如消息路由错误等，通常调用方业务逻辑不应重试。
 func AMulticastOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, ids []A, req Q) ([]IdErr[A], error) {
 	a.poseponePost()
-	if a.transport != nil {
-		errs := a.transport.multicast(a.fromSeq(a.from), anyTargets(ids), req, true)
-		var list []IdErr[A]
-		for i, id := range ids {
-			if errs[i] != nil {
-				list = append(list, IdErr[A]{Id: id, Err: errs[i]})
-			}
-		}
-		return list, nil
-	}
 	p, np := splitPostpone(a, ids)
-	list, err := FMulticast(a.Manager(), a.ilogger, a.fromSeq(a.from), np, req)
+	errs, err := sendMulticast(a, a.fromSeq(a.from), np, req, true)
 	if err != nil {
 		return nil, err
 	}
+	list := collectIdErr(np, errs)
 	for _, id := range p {
-		err := &ActorPostponeError{Id: id}
-		list = append(list, IdErr[A]{Id: id, Err: err})
+		list = append(list, IdErr[A]{Id: id, Err: &ActorPostponeError{Id: id}})
 	}
 	return list, nil
 }
@@ -546,40 +604,29 @@ func AMulticastOnceKeys[X any, A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0
 }
 
 // AMulticast 向指定 Group 的一组 Actor 发送 fire-and-forget 消息。对方忙则延后重试。
-// 返回列表中 ActorBusyError 或 ActorPostponeError 表示消息已进入延迟队列，将自动重试，调用方不应再次发送同一请求，否则会重复。
+// 返回列表只含未成功投递的目标：ActorBusyError 或 ActorPostponeError 表示消息已进入延迟队列，
+// 将自动重试，调用方不应再次发送同一请求，否则会重复。
 // 返回其它错误如消息路由错误等，不进入延迟队列，不会自动重试，通常调用方业务逻辑也不应重试。
 func AMulticast[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, ids []A, req Q) ([]IdErr[A], error) {
 	a.poseponePost()
-	if a.transport != nil {
-		errs := a.transport.multicast(a.fromSeq(a.from), anyTargets(ids), req, false)
-		var result []IdErr[A]
-		for i, id := range ids {
-			e := errs[i]
-			if e == nil {
-				continue
-			}
-			result = append(result, IdErr[A]{Id: id, Err: e})
-			if _, ok := e.(*ActorBusyError); ok {
-				appendPostpone(a, id, req)
-			}
-		}
-		return result, nil
-	}
 	p, np := splitPostpone(a, ids)
-	list, err := FMulticast(a.Manager(), a.ilogger, a.fromSeq(a.from), np, req)
+	errs, err := sendMulticast(a, a.fromSeq(a.from), np, req, false)
 	if err != nil {
 		return nil, err
 	}
-	b, nb := splitIdErr(list)
-	result := nb
-	for _, id := range b {
-		err := &ActorBusyError{Id: id}
-		result = append(result, IdErr[A]{Id: id, Err: err})
-		appendPostpone(a, id, req)
+	var result []IdErr[A]
+	for i, id := range np {
+		e := errs[i]
+		if e == nil {
+			continue
+		}
+		result = append(result, IdErr[A]{Id: id, Err: e})
+		if _, ok := e.(*ActorBusyError); ok {
+			appendPostpone(a, id, req)
+		}
 	}
 	for _, id := range p {
-		err := &ActorPostponeError{Id: id}
-		result = append(result, IdErr[A]{Id: id, Err: err})
+		result = append(result, IdErr[A]{Id: id, Err: &ActorPostponeError{Id: id}})
 		appendPostpone(a, id, req)
 	}
 	return result, nil

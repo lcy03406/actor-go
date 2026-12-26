@@ -1,15 +1,22 @@
 package actor
 
 // TestControl 是单测作用域：它持有的是一个**真实的 *ActorControl**，只在其两个
-// 外部边界上做拦截，不再提供一套与之平行的假控制块：
+// 外部边界上做拦截：
 //
-//   - transport（出站投递）：Post / PostOnce / Call / Multicast / Broadcast 记录目标与
-//     消息，Call 可按用例脚本回包（任意 reply 类型，在泛型入口用类型断言取回）；
+//   - transport（出站投递）：原样转交 TestNet——端点注册（Peer/Stub）、记录、队列、
+//     未路由判定都在 TestNet，本类型不持有任何记录或脚本；
 //   - timerScheduler（墙钟调度）：定时器到期判定基于调用方提供的虚拟时钟，FireDue
 //     手动触发；到期落点仍走真实 fireTimer（存续校验 / from=timer.N / panic 捕获）。
 //
 // 其余语义全部走真实 ActorControl：fromSeq 序号、延后队列与忙重试、错误分类、
 // Timer / StopTimer 记账、Quit / Open 的 active 翻转、Logger、Context。
+//
+// 控制块经 newControlBase + newFromSeq 构造（与生产 newActorContext 共用底座），
+// 初始化字段不会与生产漂移。
+//
+// 出站没有"静默成功"缺省值：Options.Net 为 nil 时自建一个空 TestNet，任何出站都会
+// 返回 *ActorNotFoundError 并计入 Unrouted。一个 Actor 一个 TestControl，同一用例里的
+// 多个 TestControl 共享同一个 TestNet（Options.Net）。
 //
 // Context 取自 mgr（真实 Manager 根 ctx），因此 worldvars / seq 等 per-Manager 绑定值
 // 在测试里同样可解析；mgr 为 nil 时退回 Options.Context / context.Background()。
@@ -19,17 +26,9 @@ import (
 	"io"
 	"log/slog"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 )
-
-// TestPost 记录一条被测试作用域截获的投递。
-type TestPost struct {
-	Target any
-	Req    any
-	Once   bool // true = APostOnce / AMulticastOnce；false = APost / AMulticast / Broadcast
-}
 
 // TestControlOptions 配置测试作用域。
 type TestControlOptions struct {
@@ -43,9 +42,9 @@ type TestControlOptions struct {
 	Actor ActorIdBase
 	// Advance 虚拟钟推进钩子（可选）：ACall 忙重试的退避等待会调它，使测试不需要真实 Sleep。
 	Advance func(d time.Duration)
-	// Bus 内存对端总线（可选）：去向已 Subscribe 对端的 Post 排入总线队列，由 Pump 投递；
-	// 未注册目标仍走记录 / OnPost 脚本。
-	Bus *TestBus
+	// Net 出站网络（可选）：同一用例里的多个 TestControl 共享同一个 TestNet 才能互相
+	// Peer/Stub 路由。nil 时自建一个空 TestNet（任何出站都会报未路由）。
+	Net *TestNet
 }
 
 type testActorId string
@@ -62,13 +61,9 @@ type virtualTimer struct {
 type TestControl struct {
 	mu      sync.Mutex
 	ctrl    *ActorControl
-	posts   []TestPost
-	calls   []TestPost
-	onCall  func(target any, req any) (any, error)
-	onPost  func(target any, req any, once bool) error
+	net     *TestNet
 	now     func() time.Time
 	advance func(d time.Duration)
-	bus     *TestBus
 	// 虚拟调度器状态（只存到期时间与回调；真正的定时器记账在 ActorControl.timers）。
 	timers map[int]*virtualTimer
 	nextID int
@@ -97,157 +92,53 @@ func NewTestControl(mgr *Manager, opts TestControlOptions) *TestControl {
 	if actorId == nil {
 		actorId = testActorId("test")
 	}
+	net := opts.Net
+	if net == nil {
+		net = NewTestNet()
+	}
 	tc := &TestControl{
+		net:     net,
 		now:     now,
 		advance: opts.Advance,
-		bus:     opts.Bus,
 		timers:  make(map[int]*virtualTimer),
 	}
-	seq := new(int)
-	fromSeq := func(f From) From {
-		*seq++
-		reqSeq := string(actorId.ActorType()) + "." + actorId.String() + "." + strconv.Itoa(*seq)
-		origin := f.Origin
-		if origin == "" {
-			origin = reqSeq
-		}
-		return From{Origin: origin, ReqSeq: reqSeq}
-	}
-	tc.ctrl = &ActorControl{
-		ctx:       ctx,
-		alogger:   logger,
-		ilogger:   logger,
-		from:      From{},
-		fromSeq:   fromSeq,
-		mgr:       mgr,
-		cancel:    func() {},
-		selfId:    actorId,
-		transport: tc,
-		sched:     tc,
-		sleepFn:   tc.sleep,
-	}
+	ctrl := newControlBase(controlBase{
+		ctx:     ctx,
+		logger:  logger,
+		fromSeq: newFromSeq(actorBaseName(actorId)),
+		mgr:     mgr,
+		cancel:  func() {},
+		selfId:  actorId,
+	})
+	ctrl.transport = tc
+	ctrl.sched = tc
+	ctrl.sleepFn = tc.sleep
+	tc.ctrl = &ctrl
 	return tc
 }
 
 // Control 返回真实测试控制块（可传给任何接受 *ActorControl 的业务函数）。
 func (tc *TestControl) Control() *ActorControl { return tc.ctrl }
 
-// OnCall 设置 ACall 的脚本回包。fn 返回的 any 会按调用方的 reply 类型断言；
-// 返回 nil 表示零值 reply + nil error。
-func (tc *TestControl) OnCall(fn func(target any, req any) (any, error)) {
-	tc.mu.Lock()
-	tc.onCall = fn
-	tc.mu.Unlock()
-}
+// Net 返回本控制块使用的出站网络（Options.Net 未指定时是自建的私有空网络）。
+func (tc *TestControl) Net() *TestNet { return tc.net }
 
-// OnPost 设置 Post / PostOnce / Multicast / Broadcast 的脚本结果（默认 nil = 成功投递）。
-func (tc *TestControl) OnPost(fn func(target any, req any, once bool) error) {
-	tc.mu.Lock()
-	tc.onPost = fn
-	tc.mu.Unlock()
-}
-
-// Posts 返回已截获的 Post / PostOnce / Multicast / Broadcast 记录（拷贝）。
-func (tc *TestControl) Posts() []TestPost {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	out := make([]TestPost, len(tc.posts))
-	copy(out, tc.posts)
-	return out
-}
-
-// TakePosts 返回并清空 Post 记录。
-func (tc *TestControl) TakePosts() []TestPost {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	out := tc.posts
-	tc.posts = nil
-	return out
-}
-
-// Calls 返回已截获的 Call 记录（拷贝）。
-func (tc *TestControl) Calls() []TestPost {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	out := make([]TestPost, len(tc.calls))
-	copy(out, tc.calls)
-	return out
-}
-
-// TakeCalls 返回并清空 Call 记录。
-func (tc *TestControl) TakeCalls() []TestPost {
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
-	out := tc.calls
-	tc.calls = nil
-	return out
-}
-
-// ResetRecords 清空 Post / Call 记录（保留脚本回包与定时器）。
-func (tc *TestControl) ResetRecords() {
-	tc.mu.Lock()
-	tc.posts = nil
-	tc.calls = nil
-	tc.mu.Unlock()
-}
-
-// ── transport 实现 ─────────────────────────────────────────────
+// ── transport 实现（全部委托 TestNet）───────────────────────────
 
 func (tc *TestControl) post(from From, target any, req any, once bool) error {
-	tc.mu.Lock()
-	tc.posts = append(tc.posts, TestPost{Target: target, Req: req, Once: once})
-	fn := tc.onPost
-	bus := tc.bus
-	tc.mu.Unlock()
-	if bus != nil && bus.enqueue(from, target, req, once) {
-		return nil // 已注册对端：由总线队列投递，不走脚本
-	}
-	if fn != nil {
-		return fn(target, req, once)
-	}
-	return nil
+	return tc.net.deliverPost(from, target, req, once)
 }
 
-func (tc *TestControl) call(_ context.Context, _ From, target any, req any) (any, error) {
-	tc.mu.Lock()
-	tc.calls = append(tc.calls, TestPost{Target: target, Req: req})
-	fn := tc.onCall
-	tc.mu.Unlock()
-	if fn != nil {
-		return fn(target, req)
-	}
-	return nil, nil
+func (tc *TestControl) call(_ context.Context, from From, target any, req any) (any, error) {
+	return tc.net.deliverCall(from, target, req)
 }
 
 func (tc *TestControl) multicast(from From, targets []any, req any, once bool) []error {
-	tc.mu.Lock()
-	for _, target := range targets {
-		tc.posts = append(tc.posts, TestPost{Target: target, Req: req, Once: once})
-	}
-	fn := tc.onPost
-	bus := tc.bus
-	tc.mu.Unlock()
-	errs := make([]error, len(targets))
-	for i, target := range targets {
-		if bus != nil && bus.enqueue(from, target, req, once) {
-			continue
-		}
-		if fn != nil {
-			errs[i] = fn(target, req, once)
-		}
-	}
-	return errs
+	return tc.net.deliverMulticast(from, targets, req)
 }
 
-func (tc *TestControl) broadcast(_ From, req any) (int, error) {
-	tc.mu.Lock()
-	tc.posts = append(tc.posts, TestPost{Target: nil, Req: req})
-	fn := tc.onPost
-	tc.mu.Unlock()
-	if fn != nil {
-		return 0, fn(nil, req, false)
-	}
-	return 0, nil
+func (tc *TestControl) broadcast(from From, req any) (int, error) {
+	return tc.net.deliverBroadcast(from, req)
 }
 
 // ── timerScheduler 实现（虚拟墙钟）─────────────────────────────
