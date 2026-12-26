@@ -27,14 +27,45 @@ type ActorControl struct {
 	// postponeTimer 延后队列的兜底 flush 定时器（见 armPostponeFlush）：
 	// 队列非空时武装，保证不发消息的 actor 也能周期性重试。
 	postponeTimer TimerId
-	// testHooks 仅测试控制块使用（NewTestControl）；生产 Actor 恒为 nil。
-	testHooks *TestControl
+	// selfId 本控制块所属 Actor 的身份（定时器日志的 from 用；测试作用域为受测实体 id）。
+	selfId ActorIdBase
+	// 以下三个字段是可替换的外部边界（生产恒为 nil，走默认实现；测试作用域安装可控实现）：
+	//   - transport：出站投递（Post / Call / Multicast / Broadcast），见 transport；
+	//   - sched：定时器调度（Timer / StopTimer），见 timerScheduler；
+	//   - sleepFn：ACall 忙重试的退避等待（生产按 ctx 真实等待，测试可推进虚拟钟）。
+	transport transport
+	sched     timerScheduler
+	sleepFn   func(ctx context.Context, d time.Duration)
+}
+
+// transport 是 ActorControl 的出站投递边界。
+// 生产为 nil（APost/ACall/... 直接走 Manager 泛型路由 FPost/FCall/FMulticast/FBroadcast）；
+// 测试作用域（TestControl）安装拦截实现来记录、脚本化或回环投递。
+// 它只替换"投递出去"这一步：延后队列、忙重试、错误分类、From 序号等仍是 ActorControl 的真实逻辑。
+type transport interface {
+	post(from From, target any, req any, once bool) error
+	call(ctx context.Context, from From, target any, req any) (any, error)
+	multicast(from From, targets []any, req any, once bool) []error
+	broadcast(from From, req any) (int, error)
+}
+
+// timerScheduler 是 ActorControl 的定时边界（墙钟）。
+// 生产为 nil（time.AfterFunc 到期后向 Actor 邮箱投递 timerInvoke，由 run goroutine 串行执行）；
+// 测试作用域安装虚拟调度器，在 FireDue 时同步调用同一落点 fireTimer。
+type timerScheduler interface {
+	AfterFunc(d time.Duration, fn func()) timerHandle
+}
+
+// timerHandle 调度器返回的取消句柄（等价 *time.Timer 的 Stop）。
+type timerHandle interface {
+	Stop() bool
 }
 
 type timerItem struct {
-	timer *time.Timer
-	from  From
-	name  string
+	stub *timerStub
+	stop func() bool
+	from From
+	name string
 }
 
 type postponeItem struct {
@@ -55,7 +86,9 @@ func (a *ActorControl) clear() {
 	a.flushPostpone()
 	for len(a.timers) > 0 {
 		for id, timer := range a.timers {
-			timer.timer.Stop()
+			if timer.stop != nil {
+				timer.stop()
+			}
 			delete(a.timers, id)
 		}
 	}
@@ -122,11 +155,13 @@ func (a *ActorControl) PushOnQuit(fn func()) {
 //
 // 当前正在执行的 handler 会正常执行完毕，已在 mailbox 中的后续消息会以 ActorClosedError 失败。
 func (a *ActorControl) Quit() {
-	if a.testHooks != nil {
-		a.testHooks.markQuit()
-		return
-	}
 	a.active = false
+}
+
+// Active 返回当前 active 标记（Open 置 true，Quit 置 false）。
+// 生产 run goroutine 据此结算 actorWake / actorIdle；测试作用域用它断言生命周期翻转。
+func (a *ActorControl) Active() bool {
+	return a.active
 }
 
 // Open 将 Actor 置为活跃状态，与 Quit 相对：置 active=true（离开空闲态）。
@@ -144,18 +179,15 @@ func (a *ActorControl) Quit() {
 // 若不调用 Open（且不调用 Quit），Actor 处理完当前消息后保持空闲状态，
 // 按已有逻辑处理下一条可 spawn 消息或空闲销毁。
 func (a *ActorControl) Open() {
-	if a.testHooks != nil {
-		a.testHooks.markOpen()
-		return
-	}
 	a.active = true
 }
 
 // Timer 在指定延迟后向 Actor 自身发送回调，返回可取消的 Timer Id。
+//
+// 定时器记账（id 分配 / timers 表 / StopTimer / 到期存续校验 / 日志 from / panic 捕获）
+// 全部是本方法 + fireTimer 的真实逻辑；可替换的只有"墙钟调度"这一步：
+// 生产走 time.AfterFunc + 邮箱 timerInvoke，测试作用域走虚拟调度器（sched != nil）。
 func (a *ActorControl) Timer(name string, d time.Duration, fn func()) TimerId {
-	if a.testHooks != nil {
-		return a.testHooks.timerStart(name, d, fn)
-	}
 	if a.timers == nil {
 		a.timers = make(map[TimerId]timerItem)
 	}
@@ -183,19 +215,39 @@ func (a *ActorControl) Timer(name string, d time.Duration, fn func()) TimerId {
 	}
 	a.timerId = id
 	from := a.fromSeq(a.from)
-	i := &timerStub{fn, id, nil}
-	timer := time.AfterFunc(d, a.timerFn(i))
-	i.t = timer
-	a.timers[id] = timerItem{timer, from, name}
+	i := &timerStub{fn: fn, id: id}
+	var stop func() bool
+	if a.sched != nil {
+		stop = a.sched.AfterFunc(d, func() { a.fireTimer(i) }).Stop
+	} else {
+		t := time.AfterFunc(d, a.timerFn(i))
+		stop = t.Stop
+	}
+	a.timers[id] = timerItem{stub: i, stop: stop, from: from, name: name}
 	a.ilogger.Debug("timer start", "next", from, "timer", name, "id", id)
 	return id
 }
 
+// fireTimer 是定时器到期的统一落点：生产由 timerInvoke.Invoke 在 Actor 邮箱内调用，
+// 测试作用域由虚拟调度器调用。存续校验 / 日志 from / panic 捕获在此共用一份。
+func (a *ActorControl) fireTimer(i *timerStub) {
+	item, ok := a.timers[i.id]
+	if !ok || item.stub != i {
+		return
+	}
+	delete(a.timers, i.id)
+	defer func() {
+		if r := recover(); r != nil {
+			a.ilogger.Warn("timer invoke panic", "id", a.selfId, "panic", r)
+		}
+		a.resetLogger()
+	}()
+	a.invokeLogger(makeFromBase(a.selfId, "timer."+i.id.String()))
+	i.fn()
+}
+
 // StopTimer 取消定时器，返回true表示成功取消，false表示已经触发了或ID不存在
 func (a *ActorControl) StopTimer(timerId TimerId) bool {
-	if a.testHooks != nil {
-		return a.testHooks.timerStop(timerId)
-	}
 	if a.timers == nil {
 		return false
 	}
@@ -203,8 +255,10 @@ func (a *ActorControl) StopTimer(timerId TimerId) bool {
 	if !ok {
 		return false
 	}
-	timer.timer.Stop()        //不用管Stop结果，即使取消失败也没事
-	delete(a.timers, timerId) //只要从map里拿掉，就不会执行Handler回调函数
+	if timer.stop != nil {
+		timer.stop() // 不用管 Stop 结果，即使取消失败也没事
+	}
+	delete(a.timers, timerId) // 只要从 map 里拿掉，就不会执行 Handler 回调函数
 	a.ilogger.Debug("timer stop", "next", timer.from, "timer", timer.name, "id", timerId)
 	return true
 }
@@ -285,7 +339,7 @@ func (a *ActorControl) stopPostponeFlush() {
 
 func appendPostpone[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) {
 	fn := func() error {
-		err := FPost(a.Manager(), a.ilogger, a.fromSeq(a.from), id, req)
+		err := sendPost(a, a.fromSeq(a.from), id, req, false)
 		if err != nil {
 			a.ilogger.Warn("postpone fail", "err", err)
 		}
@@ -304,20 +358,55 @@ func (a *ActorControl) hasPostpone(id any) bool {
 	return ok
 }
 
+// sendPost 是"立即投递一次 Post"的唯一出口：测试作用域装了 transport 则走它，
+// 否则走生产路由 FPost。延后队列 / 忙判定 / 日志在调用方（APost 等）照常执行。
+func sendPost[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, from From, id A, req Q, once bool) error {
+	if a.transport != nil {
+		return a.transport.post(from, id, req, once)
+	}
+	return FPost(a.Manager(), a.ilogger, from, id, req)
+}
+
+// sendCall 是"发起一次 Call"的唯一出口：测试作用域走 transport（返回值按 R 断言），
+// 否则走生产路由 FCall。重试 / 延后判定在 ACall 里照常执行。
+func sendCall[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, from From, id A, req Q) (R, error) {
+	var zero R
+	if a.transport == nil {
+		return FCall(a.Context(), a.Manager(), a.ilogger, from, id, req)
+	}
+	v, err := a.transport.call(a.Context(), from, id, req)
+	if err != nil {
+		return zero, err
+	}
+	if v == nil {
+		return zero, nil
+	}
+	r, ok := v.(R)
+	if !ok {
+		return zero, fmt.Errorf("actor: test transport call reply %T does not match %T", v, zero)
+	}
+	return r, nil
+}
+
+func anyTargets[A ActorId](ids []A) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
+}
+
 // APostOnce 向指定 Group 中的 Actor 发送 fire-and-forget 消息。
 // 返回 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
 // 返回其它错误如消息路由错误等，通常调用方业务逻辑不应重试。
 func APostOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) error {
-	if a.testHooks != nil {
-		return a.testHooks.recordPost(id, req, true)
-	}
 	a.poseponePost()
 	if a.hasPostpone(id) {
 		err := &ActorPostponeError{Id: id}
 		a.ilogger.Warn("postonce postpone error")
 		return err
 	}
-	err := FPost(a.Manager(), a.ilogger, a.fromSeq(a.from), id, req)
+	err := sendPost(a, a.fromSeq(a.from), id, req, true)
 	if err != nil {
 		a.ilogger.Warn("postonce fail", "err", err)
 	}
@@ -329,9 +418,6 @@ func APostOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 an
 // 返回其它错误如消息路由错误等，不进入延迟队列，不会自动重试，通常调用方业务逻辑也不应重试。
 // 与普通Post类似，保证消息顺序但不保证逻辑顺序。延后期间本actor将转而执行后续逻辑，特别是能处理对方发来的请求，避免死锁。
 func APost[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) (err error) {
-	if a.testHooks != nil {
-		return a.testHooks.recordPost(id, req, false)
-	}
 	a.poseponePost()
 	if a.hasPostpone(id) {
 		// 仍然很忙，排队等待
@@ -339,7 +425,7 @@ func APost[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a
 		a.ilogger.Info("post postpone")
 	} else {
 		// 无排队，尝试立即发送
-		err = FPost(a.Manager(), a.ilogger, a.fromSeq(a.from), id, req)
+		err = sendPost(a, a.fromSeq(a.from), id, req, false)
 		if err == nil {
 			return
 		}
@@ -359,24 +445,10 @@ func APost[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a
 // 返回 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
 // 返回其它错误如消息路由错误、对端处理错误等，通常调用方业务逻辑不应重试。
 func ACall[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, id A, req Q) (rep R, err error) {
-	if a.testHooks != nil {
-		v, err := a.testHooks.recordCall(id, req)
-		if err != nil {
-			return rep, err
-		}
-		if v == nil {
-			return rep, nil
-		}
-		r, ok := v.(R)
-		if !ok {
-			return rep, fmt.Errorf("actor: TestControl call reply %T does not match %T", v, rep)
-		}
-		return r, nil
-	}
 	for i := range 3 {
 		if i > 0 {
 			t := time.Duration(i*i*20) * time.Millisecond
-			time.Sleep(t)
+			a.sleep(a.Context(), t)
 		}
 		a.poseponePost()
 		if a.hasPostpone(id) {
@@ -384,19 +456,32 @@ func ACall[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a
 			a.ilogger.Info("call postpone", "retry", i, "err", err)
 			continue
 		}
-		rep, err = FCall(a.Context(), a.Manager(), a.ilogger, a.fromSeq(a.from), id, req)
+		rep, err = sendCall(a, a.fromSeq(a.from), id, req)
 		if err == nil {
 			a.ilogger.Info("recv reply", "rep", rep)
 			return
-		} else {
-			a.ilogger.Warn("call fail", "retry", i, "err", err)
-			if _, ok := err.(*ActorBusyError); !ok {
-				return
-			}
+		}
+		a.ilogger.Warn("call fail", "retry", i, "err", err)
+		if _, ok := err.(*ActorBusyError); !ok {
+			return
 		}
 	}
 	a.ilogger.Warn("call retry fail", "err", err)
 	return
+}
+
+// sleep ACall 忙重试的退避等待：生产按 ctx 取消等待；测试作用域可同步推进虚拟钟。
+func (a *ActorControl) sleep(ctx context.Context, d time.Duration) {
+	if a.sleepFn != nil {
+		a.sleepFn(ctx, d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }
 
 func splitPostpone[A ActorId](a *ActorControl, ids []A) (p []A, np []A) {
@@ -428,16 +513,17 @@ func splitIdErr[A ActorId](list []IdErr[A]) (p []A, np []IdErr[A]) {
 // 返回列表中 ActorBusyError 或 ActorPostponeError 表示消息因对方正忙而没有成功投递，调用方可以再次发送同一请求。
 // 返回其它错误如消息路由错误等，通常调用方业务逻辑不应重试。
 func AMulticastOnce[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, ids []A, req Q) ([]IdErr[A], error) {
-	if a.testHooks != nil {
+	a.poseponePost()
+	if a.transport != nil {
+		errs := a.transport.multicast(a.fromSeq(a.from), anyTargets(ids), req, true)
 		var list []IdErr[A]
-		for _, id := range ids {
-			if err := a.testHooks.recordPost(id, req, true); err != nil {
-				list = append(list, IdErr[A]{Id: id, Err: err})
+		for i, id := range ids {
+			if errs[i] != nil {
+				list = append(list, IdErr[A]{Id: id, Err: errs[i]})
 			}
 		}
 		return list, nil
 	}
-	a.poseponePost()
 	p, np := splitPostpone(a, ids)
 	list, err := FMulticast(a.Manager(), a.ilogger, a.fromSeq(a.from), np, req)
 	if err != nil {
@@ -463,16 +549,22 @@ func AMulticastOnceKeys[X any, A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0
 // 返回列表中 ActorBusyError 或 ActorPostponeError 表示消息已进入延迟队列，将自动重试，调用方不应再次发送同一请求，否则会重复。
 // 返回其它错误如消息路由错误等，不进入延迟队列，不会自动重试，通常调用方业务逻辑也不应重试。
 func AMulticast[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, ids []A, req Q) ([]IdErr[A], error) {
-	if a.testHooks != nil {
-		var list []IdErr[A]
-		for _, id := range ids {
-			if err := a.testHooks.recordPost(id, req, false); err != nil {
-				list = append(list, IdErr[A]{Id: id, Err: err})
+	a.poseponePost()
+	if a.transport != nil {
+		errs := a.transport.multicast(a.fromSeq(a.from), anyTargets(ids), req, false)
+		var result []IdErr[A]
+		for i, id := range ids {
+			e := errs[i]
+			if e == nil {
+				continue
+			}
+			result = append(result, IdErr[A]{Id: id, Err: e})
+			if _, ok := e.(*ActorBusyError); ok {
+				appendPostpone(a, id, req)
 			}
 		}
-		return list, nil
+		return result, nil
 	}
-	a.poseponePost()
 	p, np := splitPostpone(a, ids)
 	list, err := FMulticast(a.Manager(), a.ilogger, a.fromSeq(a.from), np, req)
 	if err != nil {
@@ -504,8 +596,8 @@ func AMulticastKeys[X any, A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q
 
 // ABroadcast 向指定 Group 的所有 Actor 广播 fire-and-forget 消息。
 func ABroadcast[A ActorId, Q Request[A, R, Q0, R0], R PtrReply[R0], Q0 any, R0 any](a *ActorControl, req Q) (int, error) {
-	if a.testHooks != nil {
-		return 0, a.testHooks.recordPost(nil, req, false)
+	if a.transport != nil {
+		return a.transport.broadcast(a.fromSeq(a.from), req)
 	}
 	return FBroadcast(a.Manager(), a.ilogger, a.fromSeq(a.from), req)
 }

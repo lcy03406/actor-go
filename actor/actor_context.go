@@ -39,6 +39,7 @@ func newActorContext[A ActorId, S anyState](actor *actorRuntime[A, S]) *ActorCon
 			traceSend: actor.g.options.TraceSend,
 			mgr:       actor.g.mgr,
 			cancel:    cancel,
+			selfId:    id,
 			timerFn: func(i *timerStub) func() {
 				return func() {
 					a := g.holdActor(id)

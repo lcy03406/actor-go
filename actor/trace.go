@@ -18,7 +18,12 @@ func OriginFrom(origin string) From {
 }
 
 func MakeFrom[A ActorId](id A, seq string) From {
-	reqSeq := actorNameOf(id) + "." + seq
+	return makeFromBase(id, seq)
+}
+
+// makeFromBase 与 MakeFrom 同义，入参是擦除具体类型的 ActorIdBase（如控制块保存的 selfId）。
+func makeFromBase(id ActorIdBase, seq string) From {
+	reqSeq := string(id.ActorType()) + "." + id.String() + "." + seq
 	return From{Origin: reqSeq, ReqSeq: reqSeq}
 }
 

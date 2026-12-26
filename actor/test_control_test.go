@@ -109,12 +109,57 @@ func TestTestControlVirtualTimersAndQuit(t *testing.T) {
 		t.Fatalf("pending timers = %d", tc.PendingTimers())
 	}
 
-	a.Quit()
-	if !tc.QuitCalled() {
-		t.Fatal("Quit not recorded")
-	}
+	// Quit / Open 走真实 active 标记（不再有独立的测试标记）。
 	a.Open()
-	if tc.OpenCount() != 1 {
-		t.Fatalf("open count = %d", tc.OpenCount())
+	if !a.Active() {
+		t.Fatal("Open 后 active 应为 true")
+	}
+	a.Quit()
+	if a.Active() {
+		t.Fatal("Quit 后 active 应为 false")
+	}
+}
+
+// TestTestControlKeepsRealPostponeAndRetry 出站拦截只替换投递这一步：
+// busy 错误仍走真实的 ACall 退避重试，重试等待由虚拟钟推进而非真实 sleep。
+func TestTestControlKeepsRealPostponeAndRetry(t *testing.T) {
+	now := time.Unix(100, 0)
+	tc := NewTestControl(nil, TestControlOptions{
+		Now:     func() time.Time { return now },
+		Advance: func(d time.Duration) { now = now.Add(d) },
+	})
+	a := tc.Control()
+
+	attempts := 0
+	tc.OnCall(func(target any, req any) (any, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &ActorBusyError{Id: tcID("b")}
+		}
+		return &tcCallReply{R: 7}, nil
+	})
+	before := now
+	rep, err := ACall(a, tcID("b"), &tcCallReq{N: 1})
+	if err != nil || rep.R != 7 {
+		t.Fatalf("call = %v, %v; want 7 after busy retry", rep, err)
+	}
+	if attempts != 2 || len(tc.Calls()) != 2 {
+		t.Fatalf("attempts=%d calls=%d, want 2", attempts, len(tc.Calls()))
+	}
+	if !now.After(before) {
+		t.Fatal("busy 重试应通过虚拟钟推进等待，而不是真实 sleep")
+	}
+
+	// APost 遇 busy 仍进入真实延后队列（返回 ActorPostponeError），下一次投递由 poseponePost 驱动。
+	tc.OnPost(func(target any, req any, once bool) error {
+		return &ActorBusyError{Id: tcID("peer")}
+	})
+	if err := APost(a, tcID("peer"), &tcPostReq{N: 2}); err == nil {
+		t.Fatal("busy 的 APost 应返回错误（已入延后队列）")
+	} else if _, ok := err.(*ActorBusyError); !ok {
+		t.Fatalf("err = %T, want *ActorBusyError", err)
+	}
+	if len(a.postpone) != 1 {
+		t.Fatalf("postpone 队列 = %d, want 1（真实延后逻辑）", len(a.postpone))
 	}
 }
