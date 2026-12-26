@@ -43,6 +43,9 @@ type TestControlOptions struct {
 	Actor ActorIdBase
 	// Advance 虚拟钟推进钩子（可选）：ACall 忙重试的退避等待会调它，使测试不需要真实 Sleep。
 	Advance func(d time.Duration)
+	// Bus 内存对端总线（可选）：去向已 Subscribe 对端的 Post 排入总线队列，由 Pump 投递；
+	// 未注册目标仍走记录 / OnPost 脚本。
+	Bus *TestBus
 }
 
 type testActorId string
@@ -65,6 +68,7 @@ type TestControl struct {
 	onPost  func(target any, req any, once bool) error
 	now     func() time.Time
 	advance func(d time.Duration)
+	bus     *TestBus
 	// 虚拟调度器状态（只存到期时间与回调；真正的定时器记账在 ActorControl.timers）。
 	timers map[int]*virtualTimer
 	nextID int
@@ -96,6 +100,7 @@ func NewTestControl(mgr *Manager, opts TestControlOptions) *TestControl {
 	tc := &TestControl{
 		now:     now,
 		advance: opts.Advance,
+		bus:     opts.Bus,
 		timers:  make(map[int]*virtualTimer),
 	}
 	seq := new(int)
@@ -188,11 +193,15 @@ func (tc *TestControl) ResetRecords() {
 
 // ── transport 实现 ─────────────────────────────────────────────
 
-func (tc *TestControl) post(_ From, target any, req any, once bool) error {
+func (tc *TestControl) post(from From, target any, req any, once bool) error {
 	tc.mu.Lock()
 	tc.posts = append(tc.posts, TestPost{Target: target, Req: req, Once: once})
 	fn := tc.onPost
+	bus := tc.bus
 	tc.mu.Unlock()
+	if bus != nil && bus.enqueue(from, target, req, once) {
+		return nil // 已注册对端：由总线队列投递，不走脚本
+	}
 	if fn != nil {
 		return fn(target, req, once)
 	}
@@ -210,16 +219,20 @@ func (tc *TestControl) call(_ context.Context, _ From, target any, req any) (any
 	return nil, nil
 }
 
-func (tc *TestControl) multicast(_ From, targets []any, req any, once bool) []error {
+func (tc *TestControl) multicast(from From, targets []any, req any, once bool) []error {
 	tc.mu.Lock()
 	for _, target := range targets {
 		tc.posts = append(tc.posts, TestPost{Target: target, Req: req, Once: once})
 	}
 	fn := tc.onPost
+	bus := tc.bus
 	tc.mu.Unlock()
 	errs := make([]error, len(targets))
-	if fn != nil {
-		for i, target := range targets {
+	for i, target := range targets {
+		if bus != nil && bus.enqueue(from, target, req, once) {
+			continue
+		}
+		if fn != nil {
 			errs[i] = fn(target, req, once)
 		}
 	}
