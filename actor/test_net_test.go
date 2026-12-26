@@ -139,14 +139,25 @@ func TestTestNetDirectionalStubsRejectWrongKind(t *testing.T) {
 	a := NewTestControl(nil, TestControlOptions{Actor: tcID("a"), Net: net})
 	net.StubPost(tcID("p"), func(From, any) error { return nil })
 	net.StubCall(tcID("c"), func(_ From, req any) (any, error) { return &tcCallReply{R: 1}, nil })
-	if _, err := ACall(a.Control(), tcID("p"), &tcCallReq{N: 1}); err == nil || !strings.Contains(err.Error(), "post-only stub") {
+	_, err := ACall(a.Control(), tcID("p"), &tcCallReq{N: 1})
+	if err == nil || !strings.Contains(err.Error(), "post-only stub") {
 		t.Fatalf("Call 到 post-only stub 应显式报错，实际 %v", err)
 	}
-	if err := APostOnce(a.Control(), tcID("c"), &tcPostReq{N: 1}); err == nil || !strings.Contains(err.Error(), "call-only stub") {
+	if _, ok := err.(*TestNetMisuseError); !ok {
+		t.Fatalf("错向 Call 错误类型 = %T, want *TestNetMisuseError", err)
+	}
+	err = APostOnce(a.Control(), tcID("c"), &tcPostReq{N: 1})
+	if err == nil || !strings.Contains(err.Error(), "call-only stub") {
 		t.Fatalf("Post 到 call-only stub 应显式报错，实际 %v", err)
+	}
+	if _, ok := err.(*TestNetMisuseError); !ok {
+		t.Fatalf("错向 Post 错误类型 = %T, want *TestNetMisuseError", err)
 	}
 	if len(net.Unrouted()) != 0 {
 		t.Fatalf("错向投递记入错误但不进未路由清单，实际 %+v", net.Unrouted())
+	}
+	if m := net.Misused(); len(m) != 2 || m[0].Kind != TestSendCall || m[1].Kind != TestSendPostOnce {
+		t.Fatalf("Misused = %+v, want 2 条（1 Call + 1 PostOnce）", m)
 	}
 }
 
@@ -157,6 +168,12 @@ func TestTestNetCallToPeerFailsAndStubReplacesPeer(t *testing.T) {
 	_, err := ACall(a.Control(), tcID("b"), &tcCallReq{N: 1})
 	if err == nil || !strings.Contains(err.Error(), "Peer only receives Post") {
 		t.Fatalf("ACall 到 Peer 应显式报错，实际 %v", err)
+	}
+	if _, ok := err.(*TestNetMisuseError); !ok {
+		t.Fatalf("ACall 到 Peer 错误类型 = %T, want *TestNetMisuseError", err)
+	}
+	if len(net.Misused()) != 1 {
+		t.Fatalf("Call 到 Peer 应记入 Misused，实际 %+v", net.Misused())
 	}
 	// 同一 target 重新注册 Stub 覆盖 Peer；之后 Call 走脚本，Post 也不再入队。
 	net.Stub(tcID("b"), func(_ From, req any) (any, error) {
@@ -177,6 +194,10 @@ func TestTestNetCallToPeerFailsAndStubReplacesPeer(t *testing.T) {
 	}
 	if net.Pending() != 0 {
 		t.Fatalf("Stub 覆盖后不应再入 Peer 队列，pending=%d", net.Pending())
+	}
+	ov := net.Overrides()
+	if len(ov) != 1 || ov[0].Target != tcID("b") || ov[0].Old != "peer" || ov[0].New != "stub" {
+		t.Fatalf("同名覆盖应留痕 peer→stub，实际 %+v", ov)
 	}
 }
 
@@ -244,5 +265,33 @@ func TestTestNetTakeClearsSentButKeepsUnrouted(t *testing.T) {
 	}
 	if net.Unrouted() == nil || len(net.Unrouted()) != 1 {
 		t.Fatalf("Take 不应清掉未路由清单：%+v", net.Unrouted())
+	}
+}
+
+func TestTestNetPumpRecordsDroppedEnvelopes(t *testing.T) {
+	net := NewTestNet()
+	a := NewTestControl(nil, TestControlOptions{Actor: tcID("a"), Net: net})
+	unsub := net.Peer(tcID("b"), func(From, any) { t.Fatal("被替换后旧 Peer 不应被调用") })
+	if err := APostOnce(a.Control(), tcID("b"), &tcPostReq{N: 1}); err != nil {
+		t.Fatalf("APostOnce: %v", err)
+	}
+	// 注销后再 Post 是未路由；这里测的是"已入队、Pump 前被注销/替换"的静默丢弃：必须记入 Dropped。
+	unsub()
+	net.Peer(tcID("c"), func(From, any) { t.Fatal("被 Stub 覆盖后旧 Peer 不应被调用") })
+	if err := APostOnce(a.Control(), tcID("c"), &tcPostReq{N: 2}); err != nil {
+		t.Fatalf("APostOnce: %v", err)
+	}
+	net.StubPost(tcID("c"), func(From, any) error { return nil })
+
+	if n := net.Pump(); n != 0 {
+		t.Fatalf("Pump 应无投递（两条都已失效），实际 %d", n)
+	}
+	d := net.Dropped()
+	if len(d) != 2 || d[0].Target != tcID("b") || d[0].Kind != TestSendPostOnce || d[0].Req.(*tcPostReq).N != 1 ||
+		d[1].Target != tcID("c") || d[1].Req.(*tcPostReq).N != 2 {
+		t.Fatalf("Dropped = %+v, want b(1) + c(2)", d)
+	}
+	if len(net.Unrouted()) != 0 || len(net.Misused()) != 0 {
+		t.Fatalf("丢弃不应混入 Unrouted/Misused：unrouted=%d misused=%d", len(net.Unrouted()), len(net.Misused()))
 	}
 }

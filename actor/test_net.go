@@ -16,6 +16,16 @@ package actor
 // 未注册的目标既不静默成功也不进延后队列：Post/Call/Multicast 返回 *ActorNotFoundError，
 // 并同时记入出站日志与 Unrouted()；测试夹具应在用例结束时检查 Unrouted() 并判失败。
 //
+// 除 Unrouted 外还有两个夹具应在用例结束时判失败的清单（它们同样不是业务失败，而是测试
+// 夹具与生产出站不一致的信号）：
+//   - Misused()：端点种类错配（Post 打到只接 Call 的 Stub、Call 打到 Peer / 只接 Post 的
+//     Stub），错误类型为 *TestNetMisuseError。生产代码若吞掉返回值，仅看业务断言发现不了；
+//   - Dropped()：已入 Peer 队列、但 Pump 投递时端点已被注销或替换为非 Peer 而丢弃的消息。
+//     这些消息不会投给任何人，也不计入 Pump 的返回值。
+//
+// 另记 Overrides()：同一 target 被重复注册时的覆盖痕迹（旧/新端点种类），供用例失败时
+// 排查"夹具默认端点被后注册者换掉"。
+//
 // 为什么 Peer 不在一进 post 就同步回调对端：生产中 Post 只是投进对方邮箱，发送方当前
 // handler 返回之后才知道回执已到。同步重入会让回执在 send 返回前改写发起方状态
 // （例如 AdvancePeer 还没写回 GuardWall，AffordStart 已经到了）；显式 Pump 让测试
@@ -52,13 +62,47 @@ type TestSent struct {
 	Err    error // nil = 入队或 Stub 成功；非 nil = Stub 返回的错误 / Call 到 Peer / 未路由
 }
 
+// TestNetMisuseError 是"端点种类错配"错误：Post 打到只接 Call 的 Stub、Call 打到 Peer 或
+// 只接 Post 的 Stub。它属于*夹具配置错误*（不是脚本端点模拟的业务失败），测试夹具应在
+// 用例结束时通过 TestNet.Misused() 判失败。
+type TestNetMisuseError struct {
+	Kind   TestSendKind
+	Target any
+	Msg    string
+}
+
+func (e *TestNetMisuseError) Error() string { return e.Msg }
+
+// TestOverride 记录一次同名 target 的端点覆盖（后注册者覆盖前者）。
+type TestOverride struct {
+	Target any
+	Old    string // 被覆盖端点的种类：peer / stub / post-only stub / call-only stub
+	New    string
+}
+
 type testNetEndpoint struct {
 	peer func(from From, req any)
 	post func(from From, req any) error
 	call func(from From, req any) (any, error)
 }
 
+func endpointKind(ep *testNetEndpoint) string {
+	switch {
+	case ep == nil:
+		return "none"
+	case ep.peer != nil:
+		return "peer"
+	case ep.post != nil && ep.call != nil:
+		return "stub"
+	case ep.post != nil:
+		return "post-only stub"
+	default:
+		return "call-only stub"
+	}
+}
+
 type testNetEnvelope struct {
+	kind   TestSendKind
 	from   From
 	target any
 	req    any
@@ -70,6 +114,9 @@ type TestNet struct {
 	queue     []testNetEnvelope
 	sent      []TestSent
 	unrouted  []TestSent
+	misused   []TestSent
+	dropped   []TestSent
+	overrides []TestOverride
 }
 
 // NewTestNet 创建一个没有任何端点的出站网络（任何出站都会报未路由）。
@@ -106,6 +153,9 @@ func (n *TestNet) StubCall(target any, fn func(from From, req any) (any, error))
 
 func (n *TestNet) register(target any, ep *testNetEndpoint) func() {
 	n.mu.Lock()
+	if old := n.endpoints[target]; old != nil {
+		n.overrides = append(n.overrides, TestOverride{Target: target, Old: endpointKind(old), New: endpointKind(ep)})
+	}
 	n.endpoints[target] = ep
 	n.mu.Unlock()
 	return func() {
@@ -126,7 +176,7 @@ func (n *TestNet) Pending() int {
 
 // Pump 依次把队列中的消息投给对端 handler，直到队列排空；返回本次投递的消息数。
 // 对端处理函数 panic 时原样传播（定位到具体的入站 handler）。已注销/被替换为非 Peer
-// 端点的消息不再投递（不计入返回值）。
+// 端点的消息不再投递（不计入返回值），但会记入 Dropped() 供夹具判失败。
 func (n *TestNet) Pump() int {
 	delivered := 0
 	for {
@@ -138,10 +188,14 @@ func (n *TestNet) Pump() int {
 		env := n.queue[0]
 		n.queue = n.queue[1:]
 		ep := n.endpoints[env.target]
-		n.mu.Unlock()
 		if ep == nil || ep.peer == nil {
+			n.dropped = append(n.dropped, TestSent{
+				Kind: env.kind, From: env.from, Target: env.target, Req: env.req, Queued: true,
+			})
+			n.mu.Unlock()
 			continue
 		}
+		n.mu.Unlock()
 		ep.peer(env.from, env.req)
 		delivered++
 	}
@@ -175,6 +229,37 @@ func (n *TestNet) Unrouted() []TestSent {
 	return out
 }
 
+// Misused 返回所有端点种类错配的出站尝试（错误类型 *TestNetMisuseError）：Post 打到只接
+// Call 的 Stub、Call 打到 Peer 或只接 Post 的 Stub。夹具应在用例结束时判其为空；生产代码
+// 吞掉返回值也漏不掉。不随 Take 清空。
+func (n *TestNet) Misused() []TestSent {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]TestSent, len(n.misused))
+	copy(out, n.misused)
+	return out
+}
+
+// Dropped 返回所有已入 Peer 队列、但 Pump 投递时端点已注销或已被替换为非 Peer 端点而
+// 丢弃的消息。夹具应在用例结束时判其为空（通常意味着 Pump 前把对端换掉了或提前注销）。
+// 不随 Take 清空。
+func (n *TestNet) Dropped() []TestSent {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]TestSent, len(n.dropped))
+	copy(out, n.dropped)
+	return out
+}
+
+// Overrides 返回同名 target 被重复注册的覆盖痕迹（旧/新端点种类），仅供诊断，不判失败。
+func (n *TestNet) Overrides() []TestOverride {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]TestOverride, len(n.overrides))
+	copy(out, n.overrides)
+	return out
+}
+
 // ── 路由实现（TestControl 的 transport 边界调用）─────────────────
 
 func (n *TestNet) record(rec TestSent) {
@@ -200,6 +285,17 @@ func (n *TestNet) unroutedErr(rec TestSent) error {
 	return err
 }
 
+// misuse 记录并返回端点种类错配错误（*TestNetMisuseError），同时记进 sent 与 misused。
+func (n *TestNet) misuse(rec TestSent, msg string) error {
+	err := &TestNetMisuseError{Kind: rec.Kind, Target: rec.Target, Msg: msg}
+	rec.Err = err
+	n.mu.Lock()
+	n.sent = append(n.sent, rec)
+	n.misused = append(n.misused, rec)
+	n.mu.Unlock()
+	return err
+}
+
 type testNetTargetId struct{ target any }
 
 func (t testNetTargetId) ActorType() ActorType { return "test" }
@@ -210,7 +306,7 @@ func (n *TestNet) postOne(from From, target any, req any, kind TestSendKind) err
 	n.mu.Lock()
 	ep := n.endpoints[target]
 	if ep != nil && ep.peer != nil {
-		n.queue = append(n.queue, testNetEnvelope{from: from, target: target, req: req})
+		n.queue = append(n.queue, testNetEnvelope{kind: kind, from: from, target: target, req: req})
 		rec.Queued = true
 		n.sent = append(n.sent, rec)
 		n.mu.Unlock()
@@ -221,9 +317,7 @@ func (n *TestNet) postOne(from From, target any, req any, kind TestSendKind) err
 		return n.unroutedErr(rec)
 	}
 	if ep.post == nil {
-		rec.Err = fmt.Errorf("actor: test post to call-only stub %v (%T): register Stub / StubPost for Post family", target, req)
-		n.record(rec)
-		return rec.Err
+		return n.misuse(rec, fmt.Sprintf("actor: test post to call-only stub %v (%T): register Stub / StubPost for Post family", target, req))
 	}
 	rec.Err = ep.post(from, req)
 	n.record(rec)
@@ -247,16 +341,10 @@ func (n *TestNet) deliverCall(from From, target any, req any) (any, error) {
 		return nil, n.unroutedErr(rec)
 	}
 	if ep.peer != nil {
-		err := fmt.Errorf("actor: test call to peer %v (%T): Peer only receives Post family; register Stub for Call", target, req)
-		rec.Err = err
-		n.record(rec)
-		return nil, err
+		return nil, n.misuse(rec, fmt.Sprintf("actor: test call to peer %v (%T): Peer only receives Post family; register Stub for Call", target, req))
 	}
 	if ep.call == nil {
-		err := fmt.Errorf("actor: test call to post-only stub %v (%T): register Stub / StubCall for Call", target, req)
-		rec.Err = err
-		n.record(rec)
-		return nil, err
+		return nil, n.misuse(rec, fmt.Sprintf("actor: test call to post-only stub %v (%T): register Stub / StubCall for Call", target, req))
 	}
 	reply, err := ep.call(from, req)
 	rec.Err = err
@@ -283,7 +371,7 @@ func (n *TestNet) deliverBroadcast(from From, req any) (int, error) {
 	}
 	sort.Slice(targets, func(i, j int) bool { return fmt.Sprint(targets[i]) < fmt.Sprint(targets[j]) })
 	for _, target := range targets {
-		n.queue = append(n.queue, testNetEnvelope{from: from, target: target, req: req})
+		n.queue = append(n.queue, testNetEnvelope{kind: TestSendBroadcast, from: from, target: target, req: req})
 	}
 	n.sent = append(n.sent, TestSent{Kind: TestSendBroadcast, From: from, Req: req, Queued: len(targets) > 0})
 	n.mu.Unlock()
